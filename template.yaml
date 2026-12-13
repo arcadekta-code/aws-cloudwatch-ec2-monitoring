@@ -1,0 +1,148 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: EC2 monitoring and alerting with CloudWatch Agent and SNS
+
+Parameters:
+  AlertEmail:
+    Type: String
+    Description: Email address that receives alerts
+  LatestAmi:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+
+Resources:
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref AlertEmail
+
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ec2.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/CloudWatchAgentServerPolicy
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref InstanceRole]
+
+  NoInboundGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: No inbound access, outbound only
+
+  Server:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref LatestAmi
+      InstanceType: t3.micro
+      IamInstanceProfile: !Ref InstanceProfile
+      SecurityGroupIds: [!GetAtt NoInboundGroup.GroupId]
+      Tags: [{Key: Name, Value: monitoring-lab}]
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          dnf install -y amazon-cloudwatch-agent stress-ng
+          cat > /opt/aws/amazon-cloudwatch-agent/etc/config.json <<'JSON'
+          {
+            "metrics": {
+              "append_dimensions": {"InstanceId": "${aws:InstanceId}"},
+              "aggregation_dimensions": [["InstanceId"]],
+              "metrics_collected": {
+                "mem": {"measurement": ["mem_used_percent"]},
+                "disk": {"measurement": ["used_percent"], "resources": ["/"]}
+              }
+            }
+          }
+          JSON
+          /opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl -a fetch-config -m ec2 -s -c file:/opt/aws/amazon-cloudwatch-agent/etc/config.json
+
+  CpuAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: CPU above 80 percent
+      Namespace: AWS/EC2
+      MetricName: CPUUtilization
+      Dimensions: [{Name: InstanceId, Value: !Ref Server}]
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 2
+      Threshold: 80
+      ComparisonOperator: GreaterThanThreshold
+      AlarmActions: [!Ref AlertTopic]
+
+  MemoryAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Memory above 75 percent
+      Namespace: CWAgent
+      MetricName: mem_used_percent
+      Dimensions: [{Name: InstanceId, Value: !Ref Server}]
+      Statistic: Average
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: 75
+      ComparisonOperator: GreaterThanThreshold
+      AlarmActions: [!Ref AlertTopic]
+
+  DiskAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Root disk above 80 percent
+      Namespace: CWAgent
+      MetricName: disk_used_percent
+      Dimensions: [{Name: InstanceId, Value: !Ref Server}]
+      Statistic: Average
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: 80
+      ComparisonOperator: GreaterThanThreshold
+      AlarmActions: [!Ref AlertTopic]
+
+  StatusAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: EC2 status check failed
+      Namespace: AWS/EC2
+      MetricName: StatusCheckFailed
+      Dimensions: [{Name: InstanceId, Value: !Ref Server}]
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 2
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      AlarmActions: [!Ref AlertTopic]
+
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub '${AWS::StackName}-dashboard'
+      DashboardBody: !Sub |
+        {"widgets": [
+          {"type": "metric", "width": 8, "height": 6, "properties": {"title": "CPU", "region": "${AWS::Region}", "period": 300,
+            "metrics": [["AWS/EC2", "CPUUtilization", "InstanceId", "${Server}"]],
+            "annotations": {"horizontal": [{"value": 80, "label": "Alarm"}]}}},
+          {"type": "metric", "width": 8, "height": 6, "properties": {"title": "Memory", "region": "${AWS::Region}", "period": 60,
+            "metrics": [["CWAgent", "mem_used_percent", "InstanceId", "${Server}"]],
+            "annotations": {"horizontal": [{"value": 75, "label": "Alarm"}]}}},
+          {"type": "metric", "width": 8, "height": 6, "properties": {"title": "Disk", "region": "${AWS::Region}", "period": 60,
+            "metrics": [["CWAgent", "disk_used_percent", "InstanceId", "${Server}"]],
+            "annotations": {"horizontal": [{"value": 80, "label": "Alarm"}]}}}
+        ]}
+
+Outputs:
+  InstanceId:
+    Value: !Ref Server
